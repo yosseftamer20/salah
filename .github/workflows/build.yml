@@ -1,0 +1,920 @@
+# منبه الصلاة: بيبني ملف APK أوتوماتيك على GitHub.
+# كل كود التطبيق جوه الملف ده. شغّله من Actions ← Build APK ← Run workflow.
+name: Build APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+    paths: ['.github/workflows/build.yml']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Write app source
+        run: |
+          mkdir -p src/.
+          cat > src/pubspec.yaml <<'SALAH_EOF'
+          name: salah_reminder
+          description: منبه الصلاة مع متابعة التأخير والاستبيان
+          publish_to: 'none'
+          version: 0.1.0
+
+          environment:
+            sdk: '>=3.3.0 <4.0.0'
+
+          dependencies:
+            flutter:
+              sdk: flutter
+            geolocator: ^13.0.0
+            flutter_local_notifications: ^19.0.0
+            timezone: ^0.10.0
+            shared_preferences: ^2.3.0
+            record: ^6.0.0
+            audioplayers: ^6.1.0
+            path_provider: ^2.1.0
+
+          flutter:
+            uses-material-design: true
+          SALAH_EOF
+          mkdir -p src/lib
+          cat > src/lib/store.dart <<'SALAH_EOF'
+          import 'dart:convert';
+          import 'package:shared_preferences/shared_preferences.dart';
+
+          const prayers = ['fajr', 'dhuhr', 'asr', 'maghrib', 'isha'];
+          const prayerNames = {
+            'fajr': 'الفجر',
+            'dhuhr': 'الظهر',
+            'asr': 'العصر',
+            'maghrib': 'المغرب',
+            'isha': 'العشاء',
+          };
+          const defaultMsgs = [
+            'الصلاة قربت، جهّز نفسك',
+            'يلا قوم توضّى، فاضل 5 دقايق',
+            'صليت؟ ما تأخرش الصلاة',
+          ];
+          // أكتر من كده بنعتبرها "متأخرة"
+          const lateAfterMin = 30;
+
+          String dayKey(DateTime d) =>
+              '${d.year}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+
+          String fmt(DateTime t) =>
+              '${t.hour.toString().padLeft(2, '0')}:${t.minute.toString().padLeft(2, '0')}';
+
+          String placeAr(dynamic p) =>
+              p == 'mosque' ? 'في المسجد' : p == 'home' ? 'في البيت' : 'المكان مش محدد';
+
+          class Store {
+            static Future<SharedPreferences> _p() async {
+              final p = await SharedPreferences.getInstance();
+              await p.reload(); // مهم عشان الإجراءات اللي بتتنفذ في الخلفية
+              return p;
+            }
+
+            // سجل الصلوات: مفتاحه "تاريخ|اسم الصلاة"
+            static Future<Map<String, dynamic>> getLog() async {
+              final s = (await _p()).getString('log');
+              return s == null ? {} : Map<String, dynamic>.from(jsonDecode(s));
+            }
+
+            static Future<void> log(String dk, String pr,
+                {String? place, DateTime? at}) async {
+              final m = await getLog();
+              final k = '$dk|$pr';
+              final e = Map<String, dynamic>.from(m[k] ?? {});
+              e['prayedAt'] ??= (at ?? DateTime.now()).toIso8601String();
+              if (place != null) e['place'] = place;
+              m[k] = e;
+              await (await _p()).setString('log', jsonEncode(m));
+            }
+
+            // الرسائل المكتوبة (0 = قبل بـ10، 1 = قبل بـ5، 2 = بعد بـ5)
+            static Future<String> msg(int kind) async =>
+                (await _p()).getString('msg_$kind') ?? defaultMsgs[kind];
+            static Future<void> setMsg(int kind, String v) async =>
+                (await _p()).setString('msg_$kind', v);
+
+            // الرسائل الصوتية
+            static Future<String?> audio(int kind) async =>
+                (await _p()).getString('audio_$kind');
+            static Future<void> setAudio(int kind, String? path) async {
+              final p = await _p();
+              path == null ? await p.remove('audio_$kind') : await p.setString('audio_$kind', path);
+            }
+
+            // الموقع (القاهرة لو مفيش)
+            static Future<void> saveLoc(double lat, double lng) async =>
+                (await _p()).setStringList('loc', ['$lat', '$lng']);
+            static Future<(double, double)> loadLoc() async {
+              final l = (await _p()).getStringList('loc');
+              if (l == null) return (30.0444, 31.2357);
+              return (double.parse(l[0]), double.parse(l[1]));
+            }
+          }
+          SALAH_EOF
+          mkdir -p src/lib
+          cat > src/lib/service.dart <<'SALAH_EOF'
+          import 'dart:io';
+          import 'dart:math' as math;
+          import 'package:flutter/foundation.dart';
+          import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+          import 'package:geolocator/geolocator.dart';
+          import 'package:timezone/timezone.dart' as tz;
+          import 'store.dart';
+
+          final plugin = FlutterLocalNotificationsPlugin();
+
+          // بيتحط فيه payload لما التنبيه يفتح التطبيق، والتطبيق بيفتح شاشة التنبيه
+          final pending = ValueNotifier<String?>(null);
+
+          // ---------- مواعيد الصلاة (أوتوماتيك حسب الموقع، الطريقة المصرية) ----------
+          // الفجر 19.5° والعشاء 17.5° والعصر مذهب شافعي. محسوبة محلياً من غير إنترنت.
+          const _r = math.pi / 180;
+          double _sin(double x) => math.sin(x * _r);
+          double _cos(double x) => math.cos(x * _r);
+          double _tan(double x) => math.tan(x * _r);
+          double _fix(double a, double b) {
+            a = a - b * (a / b).floor();
+            return a < 0 ? a + b : a;
+          }
+
+          double _jul(int y, int mo, int d) {
+            if (mo <= 2) {
+              y -= 1;
+              mo += 12;
+            }
+            final a = (y / 100).floor();
+            final b = 2 - a + (a / 4).floor();
+            return (365.25 * (y + 4716)).floor() + (30.6001 * (mo + 1)).floor() + d + b - 1524.5;
+          }
+
+          // (ميل الشمس، معادلة الزمن)
+          (double, double) _sunPos(double j) {
+            final dd = j - 2451545;
+            final g = _fix(357.529 + .98560028 * dd, 360);
+            final q = _fix(280.459 + .98564736 * dd, 360);
+            final l = _fix(q + 1.915 * _sin(g) + .02 * _sin(2 * g), 360);
+            final e = 23.439 - 3.6e-7 * dd;
+            final ra = _fix(math.atan2(_cos(e) * _sin(l), _cos(l)) / _r / 15, 24);
+            return (math.asin(_sin(e) * _sin(l)) / _r, q / 15 - ra);
+          }
+
+          Map<String, DateTime> timesFor(DateTime day, double lat, double lng) {
+            final noon = DateTime(day.year, day.month, day.day, 12);
+            final utcOff = noon.timeZoneOffset.inMinutes / 60.0;
+            final jd = _jul(day.year, day.month, day.day) - lng / 360;
+
+            double mid(double t) => _fix(12 - _sunPos(jd + t).$2, 24);
+            double ang(double a, double t, bool ccw) {
+              final d = _sunPos(jd + t).$1;
+              final x = math.acos((-_sin(a) - _sin(d) * _sin(lat)) / (_cos(d) * _cos(lat))) / _r / 15;
+              return mid(t) + (ccw ? -x : x);
+            }
+
+            double asr(double f, double t) {
+              final d = _sunPos(jd + t).$1;
+              return ang(-math.atan(1 / (f + _tan((lat - d).abs()))) / _r, t, false);
+            }
+
+            var f = 5.0, dh = 12.0, a = 13.0, mg = 18.0, i = 18.0;
+            for (var k = 0; k < 2; k++) {
+              final nf = ang(19.5, f / 24, true);
+              final nd = mid(dh / 24);
+              final na = asr(1, a / 24);
+              final nm = ang(.833, mg / 24, false);
+              final ni = ang(17.5, i / 24, false);
+              f = nf;
+              dh = nd;
+              a = na;
+              mg = nm;
+              i = ni;
+            }
+            final sh = utcOff - lng / 15;
+            final base = DateTime(day.year, day.month, day.day);
+            DateTime at(double h) => base.add(Duration(seconds: ((h + sh) * 3600).round()));
+            return {
+              'fajr': at(f),
+              'dhuhr': at(dh + 1 / 60),
+              'asr': at(a),
+              'maghrib': at(mg),
+              'isha': at(i),
+            };
+          }
+
+          Future<bool> refreshLocation() async {
+            try {
+              var perm = await Geolocator.checkPermission();
+              if (perm == LocationPermission.denied) {
+                perm = await Geolocator.requestPermission();
+              }
+              if (perm == LocationPermission.denied ||
+                  perm == LocationPermission.deniedForever) return false;
+              final p = await Geolocator.getCurrentPosition(
+                  locationSettings: const LocationSettings(accuracy: LocationAccuracy.low));
+              await Store.saveLoc(p.latitude, p.longitude);
+              return true;
+            } catch (_) {
+              return false;
+            }
+          }
+
+          // ---------- الإشعارات ----------
+          Future<void> initNotifications() async {
+            const init = InitializationSettings(
+              android: AndroidInitializationSettings('@mipmap/ic_launcher'),
+              iOS: DarwinInitializationSettings(),
+            );
+            await plugin.initialize(init,
+                onDidReceiveNotificationResponse: onResponse,
+                onDidReceiveBackgroundNotificationResponse: onBgResponse);
+            final a = plugin.resolvePlatformSpecificImplementation<
+                AndroidFlutterLocalNotificationsPlugin>();
+            await a?.requestNotificationsPermission();
+            await a?.requestExactAlarmsPermission();
+            await a?.requestFullScreenIntentPermission(); // أندرويد 14+: فتح التطبيق فوق شاشة القفل
+          }
+
+          // رقم الإشعار = التاريخ + الصلاة + النوع (0..3)
+          int notifId(String dk, String pr, int kind) =>
+              int.parse(dk.replaceAll('-', '')) * 100 + prayers.indexOf(pr) * 10 + kind;
+
+          @pragma('vm:entry-point')
+          void onBgResponse(NotificationResponse r) => onResponse(r);
+
+          // payload = "تاريخ|الصلاة|النوع"
+          Future<void> onResponse(NotificationResponse r) async {
+            final parts = (r.payload ?? '').split('|');
+            if (parts.length < 3) return;
+            final dk = parts[0], pr = parts[1];
+            switch (r.actionId) {
+              case 'prayed':
+                await markPrayed(dk, pr);
+                break;
+              case 'mosque':
+                await markPrayed(dk, pr, place: 'mosque');
+                break;
+              case 'home':
+                await markPrayed(dk, pr, place: 'home');
+                break;
+              case 'no':
+                break;
+              default: // التنبيه فتح التطبيق (أو ضغطت عليه): افتح شاشة التنبيه
+                pending.value = r.payload;
+            }
+          }
+
+          // تسجيل الصلاة + إلغاء الإشعارات اللي ملهاش لازمة
+          Future<void> markPrayed(String dk, String pr, {String? place}) async {
+            await Store.log(dk, pr, place: place);
+            await plugin.cancel(notifId(dk, pr, 2)); // تنبيه "ما صليتش"
+            if (place != null) await plugin.cancel(notifId(dk, pr, 3)); // الاستبيان
+          }
+
+          NotificationDetails _details(int kind, String? soundPath) {
+            String? sound = soundPath;
+            int stamp = 0;
+            if (sound != null && File(sound).existsSync()) {
+              stamp = File(sound).lastModifiedSync().millisecondsSinceEpoch;
+            } else {
+              sound = null;
+            }
+            final actions = kind == 2
+                ? [const AndroidNotificationAction('prayed', 'صليت ✅')]
+                : kind == 3
+                    ? [
+                        const AndroidNotificationAction('mosque', '🕌 في المسجد'),
+                        const AndroidNotificationAction('home', '🏠 في البيت'),
+                        const AndroidNotificationAction('no', 'لسه'),
+                      ]
+                    : <AndroidNotificationAction>[];
+            return NotificationDetails(
+              android: AndroidNotificationDetails(
+                'salah_k${kind}_$stamp', // القناة بتتغير لما الصوت يتغير
+                'تنبيهات الصلاة',
+                importance: Importance.max,
+                priority: Priority.high,
+                category: AndroidNotificationCategory.alarm,
+                audioAttributesUsage: AudioAttributesUsage.alarm, // يرن حتى لو الموبايل على الصامت
+                fullScreenIntent: kind != 0, // يفتح التطبيق فوق شاشة القفل
+                visibility: NotificationVisibility.public,
+                sound: sound == null ? null : UriAndroidNotificationSound(Uri.file(sound).toString()),
+                actions: actions,
+              ),
+              iOS: const DarwinNotificationDetails(presentSound: true),
+            );
+          }
+
+          // بنجدول 3 أيام قدام (iOS بيسمح بـ64 إشعار بس). بتتعمل كل ما تفتح التطبيق.
+          Future<void> scheduleAll() async {
+            final loc = await Store.loadLoc();
+            final log = await Store.getLog();
+            final now = DateTime.now();
+            final msgs = [for (var k = 0; k < 3; k++) await Store.msg(k)];
+            final audios = [for (var k = 0; k < 3; k++) await Store.audio(k)];
+            await plugin.cancelAll();
+
+            // الأنواع: 0 قبل بـ10 · 1 قبل بـ5 · 2 بعد بـ5 · 3 استبيان بعد 20 · 4 وقت الأذان نفسه
+            const offsets = [-10, -5, 5, 20, 0];
+            for (var d = 0; d < 3; d++) {
+              final day = DateTime(now.year, now.month, now.day + d);
+              final dk = dayKey(day);
+              final times = timesFor(day, loc.$1, loc.$2);
+              for (final p in prayers) {
+                final name = prayerNames[p]!;
+                final e = log['$dk|$p'] as Map?;
+                for (var kind = 0; kind < 5; kind++) {
+                  final at = times[p]!.add(Duration(minutes: offsets[kind]));
+                  if (!at.isAfter(now)) continue;
+                  if (kind == 2 && e?['prayedAt'] != null) continue;
+                  if (kind == 3 && e?['place'] != null) continue;
+                  final titles = [
+                    'قبل $name بـ10 دقايق',
+                    'قبل $name بـ5 دقايق',
+                    'عدّى 5 دقايق على $name',
+                    'صليت $name فين؟',
+                    'حان وقت $name',
+                  ];
+                  await plugin.zonedSchedule(
+                    notifId(dk, p, kind),
+                    titles[kind],
+                    kind == 3
+                        ? 'في المسجد ولا في البيت؟'
+                        : kind == 4
+                            ? 'حان وقت الصلاة، قوم صلّي'
+                            : msgs[kind],
+                    tz.TZDateTime.from(at, tz.UTC),
+                    _details(kind, kind <= 2 ? audios[kind] : null),
+                    androidScheduleMode: AndroidScheduleMode.alarmClock, // زي المنبه، بيصحّي الموبايل
+                    payload: '$dk|$p|$kind',
+                  );
+                }
+              }
+            }
+          }
+          SALAH_EOF
+          mkdir -p src/lib
+          cat > src/lib/main.dart <<'SALAH_EOF'
+          import 'dart:async';
+          import 'dart:io';
+          import 'package:audioplayers/audioplayers.dart';
+          import 'package:flutter/material.dart';
+          import 'package:path_provider/path_provider.dart';
+          import 'package:record/record.dart';
+          import 'service.dart';
+          import 'store.dart';
+
+          void main() async {
+            WidgetsFlutterBinding.ensureInitialized();
+            await initNotifications();
+            // لو التنبيه هو اللي فتح التطبيق (والتطبيق كان مقفول)
+            final d = await plugin.getNotificationAppLaunchDetails();
+            final r = d?.notificationResponse;
+            if ((d?.didNotificationLaunchApp ?? false) && (r?.actionId == null || r!.actionId!.isEmpty)) {
+              pending.value = r?.payload;
+            }
+            runApp(const App());
+          }
+
+          class App extends StatelessWidget {
+            const App({super.key});
+            @override
+            Widget build(BuildContext context) => MaterialApp(
+                  title: 'منبه الصلاة',
+                  debugShowCheckedModeBanner: false,
+                  theme: ThemeData(colorSchemeSeed: const Color(0xFF1F7A5A), useMaterial3: true),
+                  darkTheme: ThemeData(
+                      colorSchemeSeed: const Color(0xFF1F7A5A),
+                      brightness: Brightness.dark,
+                      useMaterial3: true),
+                  builder: (ctx, child) =>
+                      Directionality(textDirection: TextDirection.rtl, child: child!),
+                  home: const Home(),
+                );
+          }
+
+          class Home extends StatefulWidget {
+            const Home({super.key});
+            @override
+            State<Home> createState() => _HomeState();
+          }
+
+          class _HomeState extends State<Home> with WidgetsBindingObserver {
+            int tab = 0;
+            Map<String, DateTime> today = {};
+            Map<String, dynamic> log = {};
+            (double, double) loc = (30.0444, 31.2357);
+            bool approx = false;
+            Timer? timer;
+
+            @override
+            void initState() {
+              super.initState();
+              WidgetsBinding.instance.addObserver(this);
+              pending.addListener(_onPending);
+              WidgetsBinding.instance.addPostFrameCallback((_) => _onPending());
+              load();
+              timer = Timer.periodic(const Duration(seconds: 30), (_) => setState(() {}));
+            }
+
+            void _onPending() {
+              final p = pending.value;
+              if (p == null || !mounted) return;
+              pending.value = null;
+              Navigator.of(context).push(MaterialPageRoute(builder: (_) => AlertPage(p)));
+            }
+
+            @override
+            void dispose() {
+              pending.removeListener(_onPending);
+              WidgetsBinding.instance.removeObserver(this);
+              timer?.cancel();
+              super.dispose();
+            }
+
+            // لما ترجع للتطبيق، حدّث السجل (ممكن تكون ردّيت على إشعار)
+            @override
+            void didChangeAppLifecycleState(AppLifecycleState s) async {
+              if (s == AppLifecycleState.resumed) {
+                log = await Store.getLog();
+                if (mounted) setState(() {});
+              }
+            }
+
+            Future<void> load() async {
+              final ok = await refreshLocation();
+              loc = await Store.loadLoc();
+              approx = !ok;
+              today = timesFor(DateTime.now(), loc.$1, loc.$2);
+              log = await Store.getLog();
+              if (mounted) setState(() {});
+              await scheduleAll();
+            }
+
+            Future<void> mark(String dk, String p, String? place) async {
+              await markPrayed(dk, p, place: place);
+              log = await Store.getLog();
+              if (mounted) setState(() {});
+            }
+
+            String dur(Duration d) {
+              final h = d.inHours, m = d.inMinutes % 60;
+              return h > 0 ? '$h ساعة و$m دقيقة' : '$m دقيقة';
+            }
+
+            // ---------------- اليوم ----------------
+            Widget todayPage() {
+              if (today.isEmpty) return const Center(child: CircularProgressIndicator());
+              final now = DateTime.now();
+              final dk = dayKey(now);
+              String? next;
+              for (final p in prayers) {
+                if (today[p]!.isAfter(now)) {
+                  next = p;
+                  break;
+                }
+              }
+              return ListView(padding: const EdgeInsets.all(16), children: [
+                if (approx)
+                  const Card(
+                      child: Padding(
+                          padding: EdgeInsets.all(12),
+                          child: Text('مش قادر أحدد موقعك، المواعيد تقريبية للقاهرة. فعّل الموقع من الإعدادات.'))),
+                if (next != null)
+                  Card(
+                      color: Theme.of(context).colorScheme.primaryContainer,
+                      child: Padding(
+                          padding: const EdgeInsets.all(16),
+                          child: Text(
+                              'الصلاة الجاية: ${prayerNames[next]} بعد ${dur(today[next]!.difference(now))}',
+                              style: Theme.of(context).textTheme.titleMedium))),
+                for (final p in prayers) tile(p, dk, now),
+              ]);
+            }
+
+            Widget tile(String p, String dk, DateTime now) {
+              final e = log['$dk|$p'] as Map?;
+              final t = today[p]!;
+              final prayed = e?['prayedAt'] != null;
+              String sub;
+              if (prayed) {
+                final d = DateTime.parse(e!['prayedAt']).difference(t).inMinutes;
+                sub = '✔ ${placeAr(e['place'])} · ${d <= 0 ? 'في أول الوقت' : 'بعد $d دقيقة من الأذان'}';
+              } else if (t.isBefore(now)) {
+                sub = 'عدّى ${now.difference(t).inMinutes} دقيقة ولسه ما سجلتش';
+              } else {
+                sub = 'لسه ما جاش وقتها';
+              }
+              return Card(
+                child: ListTile(
+                  leading: Text(fmt(t), style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w600)),
+                  title: Text(prayerNames[p]!),
+                  subtitle: Text(sub),
+                  trailing: e?['place'] != null
+                      ? null
+                      : PopupMenuButton<String>(
+                          child: Chip(label: Text(prayed ? 'المكان؟' : 'صليت')),
+                          onSelected: (v) => mark(dk, p, v == 'none' ? null : v),
+                          itemBuilder: (_) => [
+                            const PopupMenuItem(value: 'mosque', child: Text('🕌 في المسجد')),
+                            const PopupMenuItem(value: 'home', child: Text('🏠 في البيت')),
+                            if (!prayed) const PopupMenuItem(value: 'none', child: Text('صليت (من غير تحديد)')),
+                          ],
+                        ),
+                ),
+              );
+            }
+
+            // ---------------- المتابعة ----------------
+            Widget trackPage() {
+              final now = DateTime.now();
+              int total = 0, prayed = 0, mosque = 0, home = 0, onTime = 0, delaySum = 0;
+              final days = <Widget>[];
+              for (var i = 0; i < 7; i++) {
+                final day = DateTime(now.year, now.month, now.day - i);
+                final dk = dayKey(day);
+                final times = timesFor(day, loc.$1, loc.$2);
+                final lines = <Widget>[];
+                for (final p in prayers) {
+                  final t = times[p]!;
+                  if (!t.isBefore(now)) continue;
+                  total++;
+                  final e = log['$dk|$p'] as Map?;
+                  String s;
+                  if (e?['prayedAt'] != null) {
+                    prayed++;
+                    final d = DateTime.parse(e!['prayedAt']).difference(t).inMinutes;
+                    final delay = d < 0 ? 0 : d;
+                    delaySum += delay;
+                    if (delay <= lateAfterMin) onTime++;
+                    if (e['place'] == 'mosque') mosque++;
+                    if (e['place'] == 'home') home++;
+                    s = '✔ ${placeAr(e['place'])} · ${delay == 0 ? 'أول الوقت' : 'اتأخرت $delay د'}';
+                  } else {
+                    s = '✖ ما اتسجلتش';
+                  }
+                  lines.add(Text('${prayerNames[p]}: $s'));
+                }
+                if (lines.isNotEmpty) {
+                  days.add(Card(
+                      child: Padding(
+                          padding: const EdgeInsets.all(12),
+                          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                            Text(i == 0 ? 'النهاردة' : i == 1 ? 'إمبارح' : dk,
+                                style: const TextStyle(fontWeight: FontWeight.bold)),
+                            const SizedBox(height: 6),
+                            ...lines,
+                          ]))));
+                }
+              }
+              final avg = prayed == 0 ? 0 : (delaySum / prayed).round();
+              return ListView(padding: const EdgeInsets.all(16), children: [
+                Card(
+                    color: Theme.of(context).colorScheme.primaryContainer,
+                    child: Padding(
+                        padding: const EdgeInsets.all(16),
+                        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                          Text('آخر 7 أيام', style: Theme.of(context).textTheme.titleMedium),
+                          const SizedBox(height: 8),
+                          Text('سجّلت $prayed من $total صلاة'),
+                          Text('في أول الوقت (خلال $lateAfterMin د): $onTime'),
+                          Text('في المسجد: $mosque · في البيت: $home'),
+                          Text('متوسط التأخير: $avg دقيقة'),
+                        ]))),
+                ...days,
+              ]);
+            }
+
+            // ---------------- الإعدادات ----------------
+            Widget settingsPage() => ListView(padding: const EdgeInsets.all(16), children: [
+                  const MsgEditor(0, 'قبل الصلاة بـ10 دقايق'),
+                  const MsgEditor(1, 'قبل الصلاة بـ5 دقايق'),
+                  const MsgEditor(2, 'بعد الصلاة بـ5 دقايق (لو ما سجلتش)'),
+                  const SizedBox(height: 8),
+                  FilledButton.icon(
+                      onPressed: () async {
+                        await load();
+                        if (mounted) {
+                          ScaffoldMessenger.of(context)
+                              .showSnackBar(const SnackBar(content: Text('اتحدّثت المواعيد والتنبيهات')));
+                        }
+                      },
+                      icon: const Icon(Icons.refresh),
+                      label: const Text('حدّث الموقع والتنبيهات')),
+                  const SizedBox(height: 8),
+                  const Text('بعد الصلاة بـ20 دقيقة هيجيلك استبيان: صليت في المسجد ولا في البيت؟',
+                      style: TextStyle(fontSize: 13)),
+                ]);
+
+            @override
+            Widget build(BuildContext context) {
+              final pages = [todayPage(), trackPage(), settingsPage()];
+              return Scaffold(
+                appBar: AppBar(title: const Text('منبه الصلاة 🕌')),
+                body: pages[tab],
+                bottomNavigationBar: NavigationBar(
+                  selectedIndex: tab,
+                  onDestinationSelected: (i) => setState(() => tab = i),
+                  destinations: const [
+                    NavigationDestination(icon: Icon(Icons.access_time), label: 'اليوم'),
+                    NavigationDestination(icon: Icon(Icons.insights), label: 'المتابعة'),
+                    NavigationDestination(icon: Icon(Icons.settings), label: 'الإعدادات'),
+                  ],
+                ),
+              );
+            }
+          }
+
+          // كلمة مكتوبة + تسجيل صوتي لكل تنبيه
+          class MsgEditor extends StatefulWidget {
+            final int kind;
+            final String label;
+            const MsgEditor(this.kind, this.label, {super.key});
+            @override
+            State<MsgEditor> createState() => _MsgEditorState();
+          }
+
+          class _MsgEditorState extends State<MsgEditor> {
+            final c = TextEditingController();
+            final rec = AudioRecorder();
+            final player = AudioPlayer();
+            String? path;
+            bool recording = false;
+
+            @override
+            void initState() {
+              super.initState();
+              () async {
+                c.text = await Store.msg(widget.kind);
+                path = await Store.audio(widget.kind);
+                if (mounted) setState(() {});
+              }();
+            }
+
+            @override
+            void dispose() {
+              c.dispose();
+              rec.dispose();
+              player.dispose();
+              super.dispose();
+            }
+
+            Future<void> toggle() async {
+              if (recording) {
+                final p = await rec.stop();
+                recording = false;
+                if (p != null) {
+                  final old = path;
+                  path = p;
+                  await Store.setAudio(widget.kind, p);
+                  if (old != null && old != p) {
+                    try {
+                      await File(old).delete();
+                    } catch (_) {}
+                  }
+                  await scheduleAll();
+                }
+              } else if (await rec.hasPermission()) {
+                final dir = await getApplicationDocumentsDirectory();
+                await rec.start(const RecordConfig(),
+                    path: '${dir.path}/msg_${widget.kind}_${DateTime.now().millisecondsSinceEpoch}.m4a');
+                recording = true;
+              }
+              if (mounted) setState(() {});
+            }
+
+            Future<void> remove() async {
+              if (path != null) {
+                try {
+                  await File(path!).delete();
+                } catch (_) {}
+              }
+              path = null;
+              await Store.setAudio(widget.kind, null);
+              await scheduleAll();
+              if (mounted) setState(() {});
+            }
+
+            @override
+            Widget build(BuildContext context) => Card(
+                  child: Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                      Text(widget.label, style: const TextStyle(fontWeight: FontWeight.bold)),
+                      const SizedBox(height: 8),
+                      TextField(
+                          controller: c,
+                          decoration: const InputDecoration(border: OutlineInputBorder(), labelText: 'الكلمة المكتوبة'),
+                          onChanged: (v) => Store.setMsg(widget.kind, v)),
+                      const SizedBox(height: 8),
+                      Wrap(spacing: 8, children: [
+                        FilledButton.tonalIcon(
+                            onPressed: toggle,
+                            icon: Icon(recording ? Icons.stop : Icons.mic),
+                            label: Text(recording ? 'إيقاف' : 'سجّل صوتك')),
+                        if (path != null) ...[
+                          OutlinedButton.icon(
+                              onPressed: () => player.play(DeviceFileSource(path!)),
+                              icon: const Icon(Icons.play_arrow),
+                              label: const Text('سمّع')),
+                          IconButton(onPressed: remove, icon: const Icon(Icons.delete_outline)),
+                        ],
+                      ]),
+                    ]),
+                  ),
+                );
+          }
+
+          // شاشة التنبيه: بتتفتح لوحدها وقت الصلاة وبتشغّل صوتك
+          class AlertPage extends StatefulWidget {
+            final String payload; // تاريخ|الصلاة|النوع
+            const AlertPage(this.payload, {super.key});
+            @override
+            State<AlertPage> createState() => _AlertPageState();
+          }
+
+          class _AlertPageState extends State<AlertPage> {
+            late final List<String> parts = widget.payload.split('|');
+            late final String dk = parts[0], pr = parts[1];
+            late final int kind = int.tryParse(parts[2]) ?? 0;
+            final player = AudioPlayer();
+            String msg = '';
+            String? audio;
+
+            @override
+            void initState() {
+              super.initState();
+              () async {
+                if (kind <= 2) {
+                  msg = await Store.msg(kind);
+                  audio = await Store.audio(kind);
+                } else if (kind == 3) {
+                  msg = 'في المسجد ولا في البيت؟';
+                } else {
+                  msg = 'حان وقت الصلاة، قوم صلّي';
+                }
+                if (mounted) setState(() {});
+                play();
+              }();
+            }
+
+            Future<void> play() async {
+              if (audio != null && File(audio!).existsSync()) {
+                await player.play(DeviceFileSource(audio!));
+              }
+            }
+
+            @override
+            void dispose() {
+              player.dispose();
+              super.dispose();
+            }
+
+            Future<void> done(String? place) async {
+              await markPrayed(dk, pr, place: place);
+              if (mounted) Navigator.of(context).pop();
+            }
+
+            @override
+            Widget build(BuildContext context) {
+              final name = prayerNames[pr] ?? '';
+              final title = [
+                'قبل $name بـ10 دقايق',
+                'قبل $name بـ5 دقايق',
+                'عدّى 5 دقايق على $name',
+                'صليت $name فين؟',
+                'حان وقت $name',
+              ][kind.clamp(0, 4)];
+              return Scaffold(
+                body: SafeArea(
+                  child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+                      Text('🕌', style: Theme.of(context).textTheme.displayLarge),
+                      const SizedBox(height: 16),
+                      Text(title,
+                          textAlign: TextAlign.center,
+                          style: Theme.of(context).textTheme.headlineMedium),
+                      const SizedBox(height: 12),
+                      Text(msg,
+                          textAlign: TextAlign.center,
+                          style: Theme.of(context).textTheme.titleLarge),
+                      const SizedBox(height: 32),
+                      if (audio != null)
+                        TextButton.icon(
+                            onPressed: play, icon: const Icon(Icons.replay), label: const Text('سمّع تاني')),
+                      SizedBox(
+                          width: double.infinity,
+                          child: FilledButton(
+                              onPressed: () => done('mosque'), child: const Text('🕌 صليت في المسجد'))),
+                      const SizedBox(height: 8),
+                      SizedBox(
+                          width: double.infinity,
+                          child: FilledButton.tonal(
+                              onPressed: () => done('home'), child: const Text('🏠 صليت في البيت'))),
+                      const SizedBox(height: 8),
+                      TextButton(onPressed: () => Navigator.of(context).pop(), child: const Text('إغلاق')),
+                    ]),
+                  ),
+                ),
+              );
+            }
+          }
+          SALAH_EOF
+          mkdir -p src/tools
+          cat > src/tools/patch_android.py <<'SALAH_EOF'
+          import pathlib, re, sys
+
+          root = pathlib.Path(sys.argv[1]) / "android" / "app"
+
+          # ---- AndroidManifest.xml ----
+          mf = root / "src/main/AndroidManifest.xml"
+          s = mf.read_text(encoding="utf8")
+          perms = """    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM"/>
+              <uses-permission android:name="android.permission.USE_EXACT_ALARM"/>
+              <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT"/>
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+              <uses-permission android:name="android.permission.WAKE_LOCK"/>
+              <uses-permission android:name="android.permission.VIBRATE"/>
+              <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+              <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>
+              <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>
+          """
+          recv = """        <receiver android:exported="false" android:name="com.dexterous.flutterlocalnotifications.ScheduledNotificationReceiver"/>
+                  <receiver android:exported="false" android:name="com.dexterous.flutterlocalnotifications.ScheduledNotificationBootReceiver">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                          <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>
+                      </intent-filter>
+                  </receiver>
+          """
+          assert "<application" in s and "</application>" in s and 'android:name=".MainActivity"' in s
+          s = s.replace("<application", perms + "    <application", 1)
+          s = s.replace('android:name=".MainActivity"',
+                        'android:name=".MainActivity"\n            android:showWhenLocked="true"\n            android:turnScreenOn="true"', 1)
+          s = s.replace("</application>", recv + "    </application>", 1)
+          mf.write_text(s, encoding="utf8")
+
+          # ---- build.gradle(.kts) ----
+          kts = root / "build.gradle.kts"
+          if kts.exists():
+              t = kts.read_text(encoding="utf8")
+              assert "compileOptions {" in t
+              t = t.replace("compileOptions {", "compileOptions {\n        isCoreLibraryDesugaringEnabled = true", 1)
+              t = re.sub(r"minSdk\s*=\s*flutter\.minSdkVersion", "minSdk = 24", t)
+              t += '\ndependencies {\n    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")\n}\n'
+              kts.write_text(t, encoding="utf8")
+          else:
+              g = root / "build.gradle"
+              t = g.read_text(encoding="utf8")
+              assert "compileOptions {" in t
+              t = t.replace("compileOptions {", "compileOptions {\n        coreLibraryDesugaringEnabled true", 1)
+              t = re.sub(r"minSdkVersion\s+flutter\.minSdkVersion", "minSdkVersion 24", t)
+              t += "\ndependencies {\n    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.4'\n}\n"
+              g.write_text(t, encoding="utf8")
+          print("android patched")
+          SALAH_EOF
+
+      - name: Create Android project and apply our code
+        run: |
+          flutter create --org com.example --project-name salah_reminder --platforms=android app
+          rm -rf app/lib app/test
+          cp -r src/lib app/lib
+          cp src/pubspec.yaml app/pubspec.yaml
+          python3 src/tools/patch_android.py app
+
+      - name: Build release APK
+        working-directory: app
+        run: |
+          flutter pub get
+          flutter build apk --release
+
+      - name: Upload APK (artifact)
+        uses: actions/upload-artifact@v4
+        with:
+          name: salah-apk
+          path: app/build/app/outputs/flutter-apk/app-release.apk
+
+      - name: Publish APK (release)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Salah Reminder build ${{ github.run_number }}
+          files: app/build/app/outputs/flutter-apk/app-release.apk
